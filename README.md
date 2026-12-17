@@ -1,8 +1,43 @@
-# OCR PDF v8.0
+# OCR PDF v8.0 · Báo cáo tài chính tiếng Việt
 
-Chuyển PDF báo cáo tài chính tiếng Việt thành Markdown, JSON có bằng chứng nguồn và Excel đếm từ khóa. Pipeline sản phẩm dùng OCR GPU toàn bộ trang; CPU điều phối, xuất tài liệu, phân tích từ khóa và công bố ma trận qua SQLite.
+Chuyển một PDF hoặc cả thư mục báo cáo thành **Markdown để đọc**, **JSON để truy vết từng khối chữ và ô bảng** và **Excel để so sánh số lần xuất hiện của từ khóa**. Bạn có thể đối chiếu kết quả với vị trí trên trang gốc và đếm lại từ khóa mà không cần chạy lại OCR.
 
-Phiên bản pipeline: **8.0.0**. Cấu hình duy nhất là [`config/profiles.yaml`](config/profiles.yaml), profile `unified_gpu_full_ocr`. Tiến độ và giới hạn chất lượng lấy từ [registry v8](cai%20tien%20v2/10_TRANG_THAI_V8.json); hoàn tất lộ trình kỹ thuật không đồng nghĩa đã nghiệm thu accuracy 100%.
+[Cài đặt](#cài-đặt) · [Chạy OCR](#chạy-ocr) · [Đọc kết quả](#đọc-kết-quả) · [Đếm lại từ khóa](#đếm-từ-khóa-v1-và-tầng-2) · [Kaggle](#kaggle) · [Kiểm chứng](#kiểm-chứng)
+
+Pipeline **8.0.0** dùng profile `unified_gpu_full_ocr` trong [`config/profiles.yaml`](config/profiles.yaml). OCR toàn trang cần GPU NVIDIA hỗ trợ CUDA. Phân tích lại từ khóa trên kết quả đã xác minh chỉ cần CPU.
+
+## Hiệu năng P1 vòng 2
+
+Ngày 17/12/2026, hệ thống xử lý **10 PDF, 1.172 trang** trên RTX 2050 4 GiB với FP32 và 4 ảnh mỗi nhóm. Mỗi lượt bắt đầu với cache trống và thư mục đầu ra mới. Hai cặp chạy đảo thứ tự để kiểm tra ảnh hưởng của điều kiện máy.
+
+| Thời gian CLI | Đối chứng | P1 vòng 2 | Mức giảm |
+| --- | ---: | ---: | ---: |
+| Cặp 1, đối chứng chạy trước | 17.692,57 giây | 16.560,04 giây | 6,40% |
+| Cặp 2, P1 vòng 2 chạy trước | 18.363,74 giây | 17.798,60 giây | 3,08% |
+| **Trung bình cả bộ** | **18.028,16 giây** | **17.179,32 giây** | **4,71%** |
+| Trung bình mỗi trang | 15,38 giây | **14,66 giây** | 4,71% |
+
+Trung bình một lượt mất **4 giờ 46 phút 19 giây**, tiết kiệm khoảng **14 phút 9 giây** so với đối chứng chạy cùng đợt. Nếu so riêng với mốc ngày 16/12 (17.598,36 giây), mức giảm là 2,38%. Kết quả còn phụ thuộc vào tài liệu và phần cứng. Hai PDF ASM và HDC chậm hơn lần lượt 0,33% và 0,52%.
+
+**Cả hai cặp đều khớp 1.172/1.172 trang** về chữ, dấu, độ tin cậy của kết quả được chọn, thứ tự đọc, 50.821 số liệu, 1.351 bảng, 49.173 ô, liên kết bảng, Markdown, cảnh báo và số đếm từ khóa. VietOCR ghi riêng chỉ mục, mức lề và lý do cho 9.639 lượt thử được lược bỏ trong `omitted_candidate`.
+
+> [!IMPORTANT]
+> Phép so sánh trên kiểm tra hồi quy so với phiên bản đối chứng. Toàn bộ nhãn tham chiếu là bản nháp AI. Cả 10 PDF vẫn cần duyệt, với 25.574 cảnh báo mỗi lượt. Độ chính xác so với nhãn do con người xác nhận vẫn ở trạng thái `NOT_EVALUATED`. Hãy đối chiếu các số liệu quan trọng với PDF gốc.
+
+Xem [báo cáo nghiệm thu và mã băm từng pha](benchmark/evidence/p1r2_20261217.md). Mã nhận dạng bản trích xuất sau tích hợp là `0ada8700d6ff5f1a`.
+
+### Bật và tắt tối ưu
+
+Bốn tùy chọn dưới đây đều bật trong [profile mặc định](config/profiles.yaml). Đặt từng khóa thành `false` để tắt. Cấu hình cũ thiếu khóa nào sẽ giữ hành vi trước đây của phần đó.
+
+| Khóa trong `unified_gpu_full_ocr` | Tác dụng |
+| --- | --- |
+| `vietocr_inference.context_group_skip` | Bỏ cả nhóm thử lề khi mọi phiếu trong nhóm đều không thể thay đổi kết quả. Giữ nguyên thành phần các nhóm GPU còn chạy. |
+| `vietocr_inference.context_window_2` | Kiểm tra kết thúc chuỗi sau mỗi hai bước khi thử lề. Cần bật `context_gpu_prefix`. |
+| `document_layout.index_table_occurrences` | Tra vị trí token trong từng hàng khi đối chiếu chữ OCR với ô bảng. |
+| `document_layout.cache_layout_geometry` | Dùng lại kết quả tính hình học trong cùng lượt xử lý bố cục. |
+
+Thứ tự đọc vẫn dùng `region_tree_graph_v1`. Khi đổi cấu hình, hãy chọn thư mục đầu ra mới.
 
 ## Luồng xử lý
 
@@ -20,7 +55,7 @@ PDF gốc, cấu hình, từ điển và model đã nhận dạng
   → PDF tiếp theo
 ```
 
-OCR mới yêu cầu NVIDIA CUDA và xử lý đủ mọi trang. Thiếu GPU là lỗi; CPU vẫn có thể phân tích lại từ khóa trên extraction đã xác minh. PDF gốc, `text_raw`, source ID, bbox và bằng chứng số được giữ để truy vết.
+Để truy vết một giá trị, dùng ID của khối chữ, văn bản thô `text_raw` và khung tọa độ `bbox` để đối chiếu với PDF gốc.
 
 ## Công nghệ hiện hành
 
@@ -40,7 +75,7 @@ VietOCR Transformer đọc lại các dòng yếu với nhiều mức lề trắ
 
 ## Cài đặt
 
-Python **3.11** cho supervisor và hai worker. Driver NVIDIA phải tương thích với các thư viện CUDA trong lock. Preflight kiểm môi trường thực trước OCR; smoke tổng hợp đã chạy trên RTX 2050 4 GiB, không phải cam kết mọi workload đều vừa VRAM đó.
+Dùng **Python 3.11** cho cả ba môi trường và trình điều khiển NVIDIA tương thích với các thư viện CUDA trong [các tệp khóa phiên bản](requirements/v62). Nên dùng Git để lấy mã nguồn vì ký tự xuống dòng ảnh hưởng đến mã băm. Git áp dụng quy tắc trong [`.gitattributes`](.gitattributes).
 
 | Môi trường | Vai trò |
 | --- | --- |
@@ -52,23 +87,27 @@ Python **3.11** cho supervisor và hai worker. Driver NVIDIA phải tương thí
 
 ```powershell
 git clone https://github.com/VuTuanAn1403/OCR_pdf.git
-cd OCR_pdf
+Set-Location OCR_pdf
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[app]" uv
+$env:Path = "$PWD\.venv\Scripts;$env:Path"
 .\.venv\Scripts\python.exe scripts/setup_v62.py --python 3.11 --env-root .venv-v62
 ```
 
-Worker dùng lock riêng trong [`requirements/v62/`](requirements/v62). Không cài Docling vào supervisor hoặc trộn hai môi trường worker. Khi tiếp quản môi trường đã hoạt động, kiểm trước khi cài lại.
+Lệnh cập nhật `Path` giúp `setup_v62.py` tìm thấy `uv` trong phiên PowerShell hiện tại. Giữ riêng hai môi trường GPU để mỗi worker dùng đúng phiên bản thư viện.
 
 ### Linux
 
 ```bash
+git clone https://github.com/VuTuanAn1403/OCR_pdf.git
+cd OCR_pdf
 python3.11 -m venv .venv
 .venv/bin/python -m pip install -e ".[app]" uv
+export PATH="$PWD/.venv/bin:$PATH"
 .venv/bin/python scripts/setup_v62.py --python 3.11 --env-root .venv-v62
 ```
 
-Các lệnh vận hành bên dưới dùng đường dẫn Windows; trên Linux thay `.venv/Scripts/python.exe` bằng `.venv/bin/python`. [Dockerfile](docker/Dockerfile) có trong repository; phiên kiểm chứng ngày 20/11/2026 không build hoặc nghiệm thu container.
+Các lệnh bên dưới dùng PowerShell. Trên Linux, thay `.\.venv\Scripts\python.exe` bằng `.venv/bin/python`. Mã nguồn cũng có [Dockerfile](docker/Dockerfile). Kết quả đo P1 vòng 2 áp dụng cho môi trường Windows đã kiểm thử.
 
 ### Chuẩn bị model
 
@@ -76,7 +115,9 @@ Các lệnh vận hành bên dưới dùng đường dẫn Windows; trên Linux 
 .\.venv\Scripts\python.exe scripts/setup_vietocr_model.py
 ```
 
-Script chuẩn bị VietOCR, gồm biến thể transformer của v8. Các ONNX và snapshot Docling phải khớp đường dẫn/hash/revision trong registry. Cell chuẩn bị model của [notebook Kaggle](kaggle/ocr_pdf_kaggle.ipynb) có luồng tải các nguồn đã ghim và kiểm hash. Giữ file/cache đã khớp; không tạo lại registry từ model khác để bỏ qua kiểm tra.
+Script trên chỉ tải VietOCR, gồm cả `vgg_transformer`. Bạn cũng cần các mô hình ONNX và bản chụp Docling đúng phiên bản, đường dẫn và SHA-256 trong [danh mục mô hình](models/v62/runtime-models.json). Phần chuẩn bị mô hình của [notebook Kaggle](kaggle/ocr_pdf_kaggle.ipynb) có mã tải và kiểm tra các tệp này.
+
+Chạy kiểm tra môi trường CUDA trước khi xử lý PDF.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/preflight_v62.py --device cuda --env-root .venv-v62 --output scratch/preflight_v8_001.json
@@ -84,7 +125,7 @@ Script chuẩn bị VietOCR, gồm biến thể transformer của v8. Các ONNX 
 
 ## Chạy OCR
 
-Mỗi identity mới dùng thư mục output mới:
+Đặt PDF vào thư mục `inputs/` và chạy từ thư mục gốc của dự án. Thay `bao_cao.pdf` bằng tên tệp thực tế.
 
 ```powershell
 # Một PDF
@@ -100,7 +141,25 @@ Mỗi identity mới dùng thư mục output mới:
 .\.venv\Scripts\python.exe run_batch.py --input inputs --output output/batch_v8_001 --resume --retry-failed
 ```
 
-Điểm vào chuẩn là `ocr_pipeline.cli.main`; các launcher/alias cũ chuyển tiếp về đây. Bản `src/ocr` là tương thích legacy. Đổi `.py` trong `src/` vẫn đổi OCR identity, kể cả chỉ tách module; không sửa receipt/hash của output cũ để ép resume.
+Chỉ dùng `--resume` khi đầu vào, cấu hình, mã nguồn, mô hình và môi trường chạy vẫn khớp với lần trước. Thay đổi tệp Python trong `src/` cũng có thể đổi mã nhận dạng OCR. Khi nâng cấp từ bản cũ, giữ kết quả cũ để đối chiếu và chọn một thư mục `--output` mới.
+
+## Đọc kết quả
+
+| Bạn muốn làm gì? | Tệp cần mở |
+| --- | --- |
+| Xem tài liệu nào hoàn tất hoặc cần kiểm tra | `batch_report.json` trong thư mục batch |
+| Đọc nội dung một báo cáo | `result.md` hoặc `result.txt` trong thư mục của PDF |
+| Kiểm tra chữ, số liệu và ô bảng trên trang đầu | `pages/page-0001.json` cùng PDF gốc |
+| Xem cảnh báo và kết quả kiểm tra | `quality.json` và `validation.json` |
+| So sánh từ khóa giữa các báo cáo | `MA_TRAN_DEM_TU_KHOA_<N>_FILES.xlsx` |
+
+Ở chế độ mặc định `compact`, trường `page_refs` của `result.json` trỏ tới tệp JSON của từng trang. Dùng `--output-mode legacy` nếu phần mềm đọc kết quả cần toàn bộ trang trong trường `pages` của `result.json`.
+
+Để tạo gói duyệt tối đa 20 mục kèm ảnh cắt và bằng chứng OCR, giữ PDF gốc tại đường dẫn cũ và chọn thư mục mới bên ngoài batch nguồn.
+
+```powershell
+.\.venv\Scripts\python.exe run_batch.py --review-from output/batch_v8_001 --review-limit 20 --output output/review_v8_001
+```
 
 ## Đếm từ khóa v1 và tầng 2
 
@@ -157,7 +216,7 @@ src/ocr_structure/
 
 Xem [hướng dẫn sửa bảng tài chính](src/ocr_structure/financial_tables/README.md), [hướng dẫn chiến lược layout](src/ocr_structure/table_layout/README.md) và [hợp đồng hình học](src/ocr_structure/FINANCIAL_GEOMETRY.md). Helper import một chiều; thay cột/ô/nguồn tại module phụ trách rồi chạy test sát phạm vi.
 
-## Output
+## Cấu trúc thư mục đầu ra
 
 ```text
 output/batch_v8_001/
@@ -208,12 +267,13 @@ py -3.11 -m venv .venv-test
 .\.venv\Scripts\python.exe scripts/audit_batch_outputs.py --output output/smoke_v8_001 --report scratch/smoke_v8_001_audit.json --validate
 ```
 
-Bản kiểm chứng ngày 21/11/2026: [kết quả hồi quy và identity mã](benchmark/evidence/v8_publication_20261121.json). Log/JUnit gốc được lưu cục bộ; bản tóm tắt công khai giữ lệnh, kết quả và hash để đối chiếu.
+Ngày 17/12/2026, [đợt kiểm thử P1 vòng 2](benchmark/evidence/p1r2_20261217.md) trên Windows có **3.202 bài đạt**, bỏ qua một bài kiểm tra liên kết tượng trưng dành cho Linux. Kiểm tra thực thi CLI và kiểm tra đầu ra trên GPU đều đạt. Xem thêm [GitHub Actions của bản mã đã đo](https://github.com/VuTuanAn1403/OCR_pdf/actions/runs/50073418676) và [kết quả ngày 21/11](benchmark/evidence/v8_publication_20261121.json).
 
-Test pass, `SUCCEEDED`, confidence hoặc audit artifact không chứng minh độ chính xác trên tài liệu thật. Nghiệm thu cần GT độc lập, input/config/code/model/runtime được nhận dạng và protocol đo có thể kiểm lại. Giữ `NOT_EVALUATED` khi thiếu bằng chứng; cổng dấu 99,99% chưa được xác nhận đạt.
+Để đánh giá độ chính xác trên tài liệu thật, cần tập nhãn độc lập, dữ liệu và môi trường có thể nhận dạng lại cùng [quy trình chấm điểm](docs/quality_assurance/GROUND_TRUTH_PROTOCOL.md). Trạng thái `SUCCEEDED` chỉ xác nhận lượt chạy đã hoàn tất.
 
 ## Tài liệu liên quan
 
+- [Trạng thái lộ trình v8](cai%20tien%20v2/10_TRANG_THAI_V8.json)
 - [Kiến trúc và invariant](ARCHITECTURE.md)
 - [Bản đồ tra cứu mã nguồn](docs/development/PROJECT_MAP.md)
 - [Quy trình phát triển và kiểm chứng](docs/development/README.md)
