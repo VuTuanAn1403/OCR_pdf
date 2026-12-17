@@ -8,28 +8,38 @@ class TorchPlacementAudit:
         self.torch, self.expected = torch, device
         self.handles, self.counts, self.errors = [], {}, []
         self.registered = set()
+        self.recording_graph = False
 
     def attach(self, model, label):
         self.registered.add(label)
         torch = self.torch
-        def tensors(value):
+        def collect_devices(value, devices):
             if isinstance(value, torch.Tensor):
-                yield value
+                devices.add(value.device.type)
             elif isinstance(value, dict):
                 for v in value.values():
-                    yield from tensors(v)
+                    collect_devices(v, devices)
             elif isinstance(value, (list, tuple)):
                 for v in value:
-                    yield from tensors(v)
+                    collect_devices(v, devices)
         def observed(module, inputs, output):
-            params = list(module.parameters(recurse=False))
-            if not params:
+            # Read live parameters on every forward. Avoid the named-member
+            # generator, de-duplication and two intermediate tensor lists in
+            # this hot hook; custom parameter iterators retain their API path.
+            params = (module._parameters.values() if type(module).parameters is torch.nn.Module.parameters
+                      else module.parameters(recurse=False))
+            devices = {v.device.type for v in params if v is not None}
+            if not devices:
                 return
-            values = [*params, *tensors(inputs), *tensors(output)]
-            devices = {v.device.type for v in values}
-            self.counts[label] = self.counts.get(label, 0) + 1
+            collect_devices(inputs, devices)
+            collect_devices(output, devices)
+            # Recording launches no kernels. Still check all devices, but
+            # only actual eager forwards can satisfy the inference gate.
+            if not self.recording_graph:
+                self.counts[label] = self.counts.get(label, 0) + 1
             if devices != {self.expected}:
                 self.errors.append({"component": label, "module": type(module).__name__, "devices": sorted(devices)})
+        observed.placement_audit = self
         for module in model.modules():
             self.handles.append(module.register_forward_hook(observed))
 

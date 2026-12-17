@@ -46,9 +46,31 @@ def _table_rows(table):
     return rows
 
 
-def _cell_at_source(source_box, cell_box):
+def _token_index(rows):
+    """Keep every starting position in the original row and cell order."""
+    positions = {}
+    for row in rows.values():
+        for start, (token, *_) in enumerate(row):
+            positions.setdefault(token, []).append((row, start))
+    return positions
+
+
+def _page_validator():
+    # Boxes are immutable for the duration of this single reconciliation pass.
+    checked = {}
+
+    def validate(box):
+        key = id(box)
+        if key not in checked:
+            checked[key] = box, valid_bbox(box)
+        return checked[key][1]
+
+    return validate
+
+
+def _cell_at_source(source_box, cell_box, validate=valid_bbox):
     """A same-row cell must overlap the source's horizontal text extent."""
-    if not valid_bbox(source_box) or not valid_bbox(cell_box):
+    if not validate(source_box) or not validate(cell_box):
         return False
     x_overlap = min(source_box[2], cell_box[2]) - max(source_box[0], cell_box[0])
     y_overlap = min(source_box[3], cell_box[3]) - max(source_box[1], cell_box[1])
@@ -73,57 +95,59 @@ def _cell_contains_placed_line(source_box, cell_box, *, eps: float = PLACED_BOX_
             and cell_box[1] - eps <= source_box[1] < source_box[3] <= cell_box[3] + eps)
 
 
-def _table_occurrences(source, table, rows, used, *, placement_bbox=None, placement_tokens=None):
+def _table_occurrences(source, table, rows, used, *, placement_bbox=None, placement_tokens=None,
+                       positions=None, source_tokens=None, validate=valid_bbox):
     """Find unconsumed exact occurrences, never joining separate table rows.
 
     Missing cell geometry permits only a unique textual occurrence (the caller
     rejects ambiguity). When geometry is available it must agree with the
     source, including for each cell of an OCR line spanning several columns.
     """
-    tokens = _source_tokens(source)
+    tokens = _source_tokens(source) if source_tokens is None else source_tokens
     if not tokens or not block_is_covered(source["bbox"], [table]):
         return []
     has_cell_geometry = any(cell.bbox for cell in table.cells)
     vertical = is_oriented_line_candidate(source.get("recognition_provenance", {}))
     located_box = source["bbox"] if placement_bbox is None else placement_bbox
     matches = []
-    for row in rows.values():
-        for start in range(len(row) - len(tokens) + 1):
-            occurrence = row[start:start + len(tokens)]
-            if [item[0] for item in occurrence] != tokens:
-                continue
-            keys = {(item[1], item[2]) for item in occurrence}
-            if keys & used:
-                continue
-            if placement_tokens is not None:
-                if len({item[1] for item in occurrence}) < 2:
-                    continue  # Keep the established whole-line path for one cell.
-                located = placement_tokens[len(placement_tokens) - len(tokens):]
-                if len(located) != len(tokens) or any(
-                        token["text"] != word or not _cell_contains_placed_line(token["bbox"], item[3].bbox)
-                        for token, word, item in zip(located, tokens, occurrence)):
-                    continue
-                matches.append((keys, [{"cell_index": item[1], "row_idx": item[3].row_idx,
-                                        "col_idx": item[3].col_idx, "token_index": item[2]} for item in occurrence]))
-                continue
-            if vertical:
-                if len({item[1] for item in occurrence}) != 1:
-                    continue
-                cell = occurrence[0][3]
-                contained = (_cell_contains_placed_line(located_box, cell.bbox) if placement_bbox is not None
-                             else block_is_covered(located_box, [cell], threshold=1.0))
-                if not contained:
-                    continue
-            if has_cell_geometry and any(not _cell_at_source(located_box, item[3].bbox)
-                                         for item in occurrence):
+    starts = (positions.get(tokens[0], ()) if positions is not None else
+              ((row, start) for row in rows.values() for start in range(len(row) - len(tokens) + 1)))
+    for row, start in starts:
+        occurrence = row[start:start + len(tokens)]
+        if [item[0] for item in occurrence] != tokens:
+            continue
+        keys = {(item[1], item[2]) for item in occurrence}
+        if keys & used:
+            continue
+        if placement_tokens is not None:
+            if len({item[1] for item in occurrence}) < 2:
+                continue  # Keep the established whole-line path for one cell.
+            located = placement_tokens[len(placement_tokens) - len(tokens):]
+            if len(located) != len(tokens) or any(
+                    token["text"] != word or not _cell_contains_placed_line(token["bbox"], item[3].bbox)
+                    for token, word, item in zip(located, tokens, occurrence)):
                 continue
             matches.append((keys, [{"cell_index": item[1], "row_idx": item[3].row_idx,
-                                    "col_idx": item[3].col_idx, "token_index": item[2]}
-                                   for item in occurrence]))
+                                    "col_idx": item[3].col_idx, "token_index": item[2]} for item in occurrence]))
+            continue
+        if vertical:
+            if len({item[1] for item in occurrence}) != 1:
+                continue
+            cell = occurrence[0][3]
+            contained = (_cell_contains_placed_line(located_box, cell.bbox) if placement_bbox is not None
+                         else block_is_covered(located_box, [cell], threshold=1.0))
+            if not contained:
+                continue
+        if has_cell_geometry and any(not _cell_at_source(located_box, item[3].bbox, validate)
+                                     for item in occurrence):
+            continue
+        matches.append((keys, [{"cell_index": item[1], "row_idx": item[3].row_idx,
+                                "col_idx": item[3].col_idx, "token_index": item[2]}
+                               for item in occurrence]))
     return matches
 
 
-def _reconcile_evidence(page):
+def _reconcile_evidence(page, *, index_tokens=False, cache_geometry=False):
     """Require text as well as geometry before considering table replacement.
 
     Unmapped sources return to the visible body with a review reason. The old
@@ -175,6 +199,8 @@ def _reconcile_evidence(page):
     surviving = {b.source_id for b in page.blocks if b.source_id}
     dispositions = {}
     table_rows = [_table_rows(table) for table in page.tables]
+    positions = [_token_index(rows) if index_tokens else None for rows in table_rows]
+    validate = _page_validator() if cache_geometry else valid_bbox
     consumed = [set() for _ in page.tables]
     source_ids = {source["source_id"] for source in evidence}
     oriented_placements = {
@@ -202,14 +228,17 @@ def _reconcile_evidence(page):
         records = placement_records.get(sid, [])
         geometry = placed_line_bbox(current, records[0]) if len(records) == 1 else None
         tokens = placed_line_tokens(current, records[0]) if len(records) == 1 else None
+        words = _source_tokens(current) if cache_geometry else None
         owners = [(index, keys, mapping, False) for index, table in enumerate(page.tables)
                   if not vertical or sid in oriented_placements
                   for keys, mapping in _table_occurrences(current, table, table_rows[index], consumed[index],
-                                                         placement_bbox=geometry)]
+                                                         placement_bbox=geometry, positions=positions[index],
+                                                         source_tokens=words, validate=validate)]
         if tokens is not None:
             owners.extend((index, keys, mapping, True) for index, table in enumerate(page.tables)
                           for keys, mapping in _table_occurrences(current, table, table_rows[index], consumed[index],
-                                                                 placement_tokens=tokens))
+                                                                 placement_tokens=tokens, positions=positions[index],
+                                                                 source_tokens=words, validate=validate))
         # V8-080: a heuristic table that duplicates a model table now matches
         # the same source lines once its cells carry real boxes. The model
         # table keeps ownership; any other ambiguity still abstains.
@@ -235,7 +264,7 @@ def _reconcile_evidence(page):
             dispositions[sid] = {"status": "REPLACED_BY_TABLE", "table_id": owner.table_id,
                                  "reason": "GEOMETRY_AND_EXACT_TEXT_OCCURRENCE",
                                  "excluded_presentation_tokens": _exact_tokens(current["text"])[:
-                                     len(_exact_tokens(current["text"])) - len(_source_tokens(current))]}
+                                     len(_exact_tokens(current["text"])) - len(words if words is not None else _source_tokens(current))]}
             if preferred:
                 dispositions[sid]["owner_choice"] = "MODEL_TABLE_OVER_HEURISTIC_OVERLAP"
             if geometry is not None:
@@ -280,7 +309,8 @@ def resolve_document_layout(doc, settings=None):
     if settings["method"] != METHOD:
         raise ValueError("The document pass requires region_tree_graph_v1; legacy uses original page evidence")
     for page in doc.pages:
-        _reconcile_evidence(page)
+        _reconcile_evidence(page, index_tokens=settings.get("index_table_occurrences", False),
+                            cache_geometry=settings.get("cache_layout_geometry", False))
         logical = page.metadata.setdefault("logical_page_id", f"p{page.page_num:04d}")
         page.metadata.setdefault("physical_page_id", f"p{page.page_num:04d}")
         items = page_items(doc.file_hash, page, ignore_flow=True)

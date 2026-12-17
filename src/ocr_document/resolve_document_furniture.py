@@ -11,7 +11,8 @@ def resolve_document_furniture(doc, layout_settings):
         resolve_legacy_furniture(doc)
         doc.manifest["furniture"] = {"method": "legacy_v6_1", "quality_acceptance": "NOT_EVALUATED"}
     else:
-        DocumentFurnitureResolver(**parameters).resolve(doc)
+        DocumentFurnitureResolver(**parameters).resolve(
+            doc, cache_geometry=layout_settings.get("cache_layout_geometry", False))
     for page in doc.pages:
         reviews = sum(block.role_status == "NEEDS_REVIEW" for block in page.blocks)
         previous = page.metadata.get("furniture_review_count", 0)

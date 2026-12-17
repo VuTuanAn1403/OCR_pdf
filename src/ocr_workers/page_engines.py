@@ -56,6 +56,11 @@ def validate_page_config(config: Dict[str, Any]) -> bool:
     upscale = config.get("recognition_line_upscale", 1)
     if type(upscale) is not int or not 1 <= upscale <= 4:
         raise ConfigError("recognition_line_upscale must be an integer from 1 to 4 (1 is off)")
+    from ocr_recognition.vietocr_runtime import runtime_settings
+    try:
+        runtime_settings(config.get("vietocr_inference"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     agreement = config.get("ocr_layer_agreement", {})
     if not isinstance(agreement, dict) or set(agreement) - {"sample_lines"} \
             or type(agreement.get("sample_lines", 5)) is not int or not 3 <= agreement.get("sample_lines", 5) <= 5:
@@ -88,6 +93,9 @@ def build_page_engines(doc, config: Dict[str, Any], *, legacy_furniture: bool,
             horizontal_180_retry_threshold=config.get("horizontal_180_retry_threshold"),
             line_upscale=config.get("recognition_line_upscale", 1),
             variant=config.get("vietocr_variant", "vgg_seq2seq"),
+            inference_options=config.get("vietocr_inference"),
+            **({"preserve_uncertain_punctuation": config["preserve_uncertain_punctuation"]}
+               if "preserve_uncertain_punctuation" in config else {}),
             **detector_args,
             **({"num_threads": threads} if threads is not None else {}))
     else:

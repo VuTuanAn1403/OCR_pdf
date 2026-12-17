@@ -35,7 +35,8 @@ def retry_numeric_context(images, texts, probabilities, recognize):
         return out_images, out_texts, out_probs, {}
     candidate_texts, candidate_probs = recognize(proposals)
     audits = {}
-    for offset, (index, text, prob, context) in enumerate(zip(pending, candidate_texts, candidate_probs, contexts)):
+    for offset, (index, text, prob, context) in enumerate(
+            zip(pending, candidate_texts, candidate_probs, contexts, strict=True)):
         prob = float(prob)
         prob = prob if math.isfinite(prob) else 0.0
         audit = audits.setdefault(index, dict(method='numeric-context-consensus-v1', applied=False,

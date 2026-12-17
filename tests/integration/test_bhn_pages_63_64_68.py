@@ -17,6 +17,7 @@ from pathlib import Path
 import pymupdf
 
 import yaml
+from tests.unit.process_test_helpers import historical_profiles
 
 from src.ocr.infrastructure.pdf.pdf_inspector import PDFInspector
 from src.ocr.application.route_page import RoutePageUseCase
@@ -29,7 +30,7 @@ def test_bhn_pages_63_64_65_68_extraction():
     if not pdf_path.exists():
         pytest.skip(f"Input file {pdf_path} not found")
 
-    with open("config/profiles.yaml", "r", encoding="utf-8") as f:
+    with open(historical_profiles(), "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)["profiles"]["balanced"]
     doc = pymupdf.open(str(pdf_path))
     from src.ocr.domain.routing.routing_policy import RoutingPolicy

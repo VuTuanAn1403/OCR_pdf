@@ -65,6 +65,9 @@ def run_text(request):
                 atomic_write_json(path, page.model_dump(mode="json"))
                 files.append(path)
             observed = placement.report()
+            recognizer = processor.ocr_engine._recognizer
+            if getattr(recognizer, "decoder_runtime", None) is not None:
+                observed["vietocr_inference"] = recognizer.report()
             recognition_workload = "document"
             if observed["status"] != "VERIFIED_INFERENCE":
                 # Blank inputs need no fictitious recognizer inference.

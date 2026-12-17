@@ -31,15 +31,52 @@ def _words(text):
     return tuple(re.findall(r"\w+", unicodedata.normalize("NFC", text).casefold()))
 
 
-def _key(text):
-    # Punctuation may vary, but accents and exact numeric formats must agree.
-    return _words(text), tuple(protected_numeric_fragments(text))
-
-
-def _no_new_numbers(original, candidate):
-    remaining = iter(protected_numeric_fragments(original))
-    return all(any(old == value for old in remaining)
-               for value in protected_numeric_fragments(candidate))
+def _eligible_readings(original, confidence, candidates, start):
+    """Preserve every vote. Defer text matching until a group can qualify."""
+    threshold = max(0.9, float(confidence) + 0.025)
+    if len(candidates) < 2 or not any(c["confidence"] >= threshold for c in candidates):
+        return []
+    baseline_words = _words(original)
+    # Only memoize the lexical analysis of this line, never an OCR result.
+    words = {}
+    by_words = defaultdict(list)
+    for i, candidate in enumerate(candidates):
+        text = candidate["text_raw"]
+        if text not in words:
+            words[text] = _words(text)
+        if len(words[text]) < len(baseline_words):
+            by_words[words[text]].append((start + i, i, candidate["confidence"]))
+    eligible = []
+    original_numbers = None
+    for candidate_words, matches in by_words.items():
+        if len(matches) < 2:
+            continue
+        # Punctuation may vary, but accents and exact numeric formats must agree.
+        variants = defaultdict(list)
+        numbers = {}
+        for entry in matches:
+            text = candidates[entry[1]]["text_raw"]
+            if text not in numbers:
+                numbers[text] = tuple(protected_numeric_fragments(text))
+            variants[numbers[text]].append(entry)
+        for fragments, members in variants.items():
+            if len(members) < 2:
+                continue
+            best = max(members, key=lambda value: value[2])
+            if best[2] < threshold:
+                continue
+            if fragments:
+                if original_numbers is None:
+                    original_numbers = protected_numeric_fragments(original)
+                remaining = iter(original_numbers)
+                if not all(any(old == value for old in remaining) for value in fragments):
+                    continue
+            matched = sum(block.size for block in SequenceMatcher(
+                None, baseline_words, candidate_words, autojunk=False).get_matching_blocks())
+            # Retain the original tie break including global crop position.
+            eligible.append((matched - len(candidate_words), len(members),
+                             sum(row[2] for row in members) / len(members), best))
+    return eligible
 
 
 def retry_line_context(images, texts, probabilities, recognize, *, skip_indices=()):
@@ -48,9 +85,18 @@ def retry_line_context(images, texts, probabilities, recognize, *, skip_indices=
     This selects a complete model reading, never edits or truncates a string.
     Both readings remain in the audit; numeric disagreements require review.
     """
+    engine = getattr(recognize, "__self__", None)
+    if (getattr(engine, "optimize_context", False) and engine.batch_size == 4 and engine.line_upscale == 1
+            and engine._recognizer.options.get("context_group_skip")):
+        from ocr_recognition.context_groups import retry_groups
+        try:
+            return retry_groups(images, texts, probabilities, engine._recognizer, skip_indices)
+        except RuntimeError:
+            # Restart from full membership. The existing chunk-level OOM policy still applies.
+            pass
     result_images, result_texts, result_probs = list(images), list(texts), list(probabilities)
     pending, proposals, contexts = [], [], []
-    for index, (image, text, prob) in enumerate(zip(images, texts, probabilities)):
+    for index, (image, text, prob) in enumerate(zip(images, texts, probabilities, strict=True)):
         if index in skip_indices:
             continue
         if not text.strip() or not math.isfinite(float(prob)) or not 0.6 <= float(prob) < 0.9:
@@ -68,9 +114,9 @@ def retry_line_context(images, texts, probabilities, recognize, *, skip_indices=
     if not proposals:
         return result_images, result_texts, result_probs, {}
     candidate_texts, candidate_probs = recognize(proposals)
-    audits, groups = {}, defaultdict(lambda: defaultdict(list))
+    audits, starts = {}, {}
     for offset, (index, text, probability, context) in enumerate(
-            zip(pending, candidate_texts, candidate_probs, contexts)):
+            zip(pending, candidate_texts, candidate_probs, contexts, strict=True)):
         probability = float(probability)
         probability = probability if math.isfinite(probability) else 0.0
         audit = audits.setdefault(index, {
@@ -79,25 +125,10 @@ def retry_line_context(images, texts, probabilities, recognize, *, skip_indices=
             "candidates": [], "selected_candidate": None, "numeric_disagreement": False,
             "disposition": "KEPT_BASELINE",
         })
-        candidate_index = len(audit["candidates"])
+        starts.setdefault(index, offset)
         audit["candidates"].append({"text_raw": text, "confidence": probability, **context})
-        groups[index][_key(text)].append((offset, candidate_index, probability))
-    for index, variants in groups.items():
-        eligible = []
-        for members in variants.values():
-            best = max(members, key=lambda value: value[2])
-            text = candidate_texts[best[0]]
-            if (len(members) >= 2 and best[2] >= max(0.9, float(probabilities[index]) + 0.025)
-                    and len(_words(text)) < len(_words(texts[index]))
-                    and _no_new_numbers(texts[index], text)):
-                baseline_words, candidate_words = _words(texts[index]), _words(text)
-                matched = sum(block.size for block in SequenceMatcher(
-                    None, baseline_words, candidate_words, autojunk=False).get_matching_blocks())
-                # Prefer preserving observed words over introducing a new spelling,
-                # even if more contexts repeat the changed accent or word.
-                novel_words = len(candidate_words) - matched
-                eligible.append((-novel_words, len(members),
-                                 sum(row[2] for row in members) / len(members), best))
+    for index, audit in audits.items():
+        eligible = _eligible_readings(texts[index], probabilities[index], audit["candidates"], starts[index])
         if not eligible:
             continue
         _, _, _, (offset, candidate_index, confidence) = max(eligible)

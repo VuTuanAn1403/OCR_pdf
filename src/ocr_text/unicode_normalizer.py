@@ -63,6 +63,7 @@ class UnicodeNormalizer:
         if not text:
             return ""
 
+        # Skip expensive prefix searches when their required marker is absent.
         # 1. ASCII control characters mapped to đ / Đ
         # \x19 is uppercase Đ in HelveticaNeue-Medium (e.g. \x19iều hành, \x19ồng quản trị)
         text = text.replace("\x19", "Đ")
@@ -82,7 +83,8 @@ class UnicodeNormalizer:
                 return prefix + "Đ" + next_c
             return prefix + "đ" + next_c
 
-        text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)\x17([a-zA-Z\u00C0-\u1EF9])', _rep_x17, text)
+        if "\x17" in text:
+            text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)\x17([a-zA-Z\u00C0-\u1EF9])', _rep_x17, text)
         text = text.replace("\x17", "đ")
 
         # \x0e in HelveticaNeue:
@@ -93,7 +95,8 @@ class UnicodeNormalizer:
                 return prefix + "Đ" + next_c
             return prefix + "đ" + next_c
 
-        text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)\x0e([a-zA-Z\u00C0-\u1EF9])', _rep_x0e, text)
+        if "\x0e" in text:
+            text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)\x0e([a-zA-Z\u00C0-\u1EF9])', _rep_x0e, text)
         text = text.replace("\x0e", "đ")
 
         # \x84 (cp1252 '„') and \x8c (cp1252 'Œ')
@@ -104,7 +107,8 @@ class UnicodeNormalizer:
                 return prefix + "Đ" + next_c
             return prefix + "đ" + next_c
 
-        text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)[\x84\x8c]([a-zA-Z\u00C0-\u1EF9])', _rep_cp1252_d, text)
+        if "\x84" in text or "\x8c" in text:
+            text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)[\x84\x8c]([a-zA-Z\u00C0-\u1EF9])', _rep_cp1252_d, text)
         text = text.replace("\x84", "đ").replace("\x8c", "đ")
 
         # 2. Adobe InDesign typography corruption
@@ -116,7 +120,8 @@ class UnicodeNormalizer:
                 return prefix + "Đ" + word
             return prefix + "đ" + word
 
-        text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)„([a-zA-Z\u00C0-\u1EF9])', _rep_low_quote, text)
+        if "„" in text:
+            text = re.sub(r'(^|.*?[\n.!?•\-–—*()\[\]"“\s]|\b(?:Ban|Hội|Đại)\s+)„([a-zA-Z\u00C0-\u1EF9])', _rep_low_quote, text)
         text = text.replace("„", "đ")
 
         # Œ (U+0152) -> Đ when followed by Vietnamese vowel or word char

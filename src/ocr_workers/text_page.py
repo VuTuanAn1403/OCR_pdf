@@ -69,6 +69,9 @@ class TextPageExtractor:
         if executor is not None:
             executor.shutdown(wait=True)
             self._ocr_executor = None
+        recognizer = getattr(getattr(self, "ocr_engine", None), "_recognizer", None)
+        if hasattr(recognizer, "shutdown_prefetch"):
+            recognizer.shutdown_prefetch()
         self.structure_extractor.close()
 
     def _record_ocr_failure(self, message: str) -> None:

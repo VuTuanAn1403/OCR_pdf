@@ -45,9 +45,20 @@ def main():
     stages = request.get("stages")
     if stages and stages[args.phase]["code"] != stage_fingerprint(args.phase):
         raise RuntimeError(f"Phase {args.phase} code differs from its stage key; restart with a new generation")
-    for path, digest in {**request["model_hashes"], **request["lock_hashes"]}.items():
-        if sha256(path) != digest:
-            raise RuntimeError(f"Runtime input changed during document phases: {path}")
+    _verify_inputs(request)
+    getattr(importlib.import_module(PHASE_MODULES[args.phase]), f"run_{args.phase}")(request)
+    # Everything the phase imported must be inside the fingerprinted files and
+    # inside this phase's own closure, or its stage key could miss a change.
+    from ocr_runtime.fingerprint import assert_loaded_code_fingerprinted, assert_loaded_code_in_stage
+    assert_loaded_code_fingerprinted()
+    assert_loaded_code_in_stage(args.phase)
+
+
+def _verify_inputs(request):
+    from ocr_runtime.model_registry import first_changed_file
+    changed = first_changed_file({**request["model_hashes"], **request["lock_hashes"]}, sha256)
+    if changed is not None:
+        raise RuntimeError(f"Runtime input changed during document phases: {changed}")
     # The files this process would load must be the pinned ones (F06).
     from ocr_runtime.paths import registry_model_path
     for name, path in (request.get("model_selection") or {}).items():
@@ -58,12 +69,6 @@ def main():
         from ocr_runtime.model_registry import validate_registry
         validate_registry(read(Path(request["model_registry_path"])),
                           vietocr_variant=request["config"].get("vietocr_variant", "vgg_seq2seq"))
-    getattr(importlib.import_module(PHASE_MODULES[args.phase]), f"run_{args.phase}")(request)
-    # Everything the phase imported must be inside the fingerprinted files and
-    # inside this phase's own closure, or its stage key could miss a change.
-    from ocr_runtime.fingerprint import assert_loaded_code_fingerprinted, assert_loaded_code_in_stage
-    assert_loaded_code_fingerprinted()
-    assert_loaded_code_in_stage(args.phase)
 
 
 if __name__ == "__main__":

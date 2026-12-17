@@ -40,9 +40,19 @@ def _lookalike_spans(text):
 
 
 def _candidate(document_id, pdf_hash, page, value, locator, frozen, keywords):
+    from ocr_text.reading_changes import retry_changes
     raw = value.get("text_raw", value.get("text", ""))
     text = value.get("text_corrected", value.get("text", raw))
     reasons = list(value.get("review_reason_codes") or [])
+    provenance = frozen.get("recognition_provenance") or value.get("recognition_provenance") or {}
+    changes = retry_changes(provenance, frozen.get("text_raw", raw))
+    if changes:
+        if any("before" in change for change in changes):
+            reasons.append("ocr_retry_reading_changed")
+        if any(change.get("numeric") for change in changes):
+            reasons.append("ocr_retry_numeric_change")
+        if any("error" in change or change.get("words") is None for change in changes):
+            reasons.append("ocr_retry_evidence_incomplete")
     if value.get("review_reason"):
         reasons.append(value["review_reason"])
     if value.get("needs_review") is not False:
@@ -69,7 +79,8 @@ def _candidate(document_id, pdf_hash, page, value, locator, frozen, keywords):
             "page_width": page["width"], "page_height": page["height"],
             "confidence": value.get("confidence"), "confidence_source": value.get("confidence_source", "unavailable"),
             "quality_score": value.get("quality_score"),
-            "recognition_provenance": value.get("recognition_provenance", frozen.get("recognition_provenance", {})),
+            "recognition_provenance": provenance,
+            **({"retry_changes": changes} if changes else {}),
             "reasons": list(dict.fromkeys(reasons)), "keyword_matches": matches,
             "keyword_offsets_space": "text_corrected_nfc_casefold", "lookalike_tokens": lookalikes,
             "lookalike_spans": {"text_raw": corrected_spans if raw == text else _lookalike_spans(raw or ""),
@@ -179,6 +190,15 @@ def _markdown(rows, total, offset):
                       "Keyword literal trong chữ xuất", *keyword_context, *lookalike_context,
                       "Chữ thô", row["text_raw"], "Chữ xuất", row["text_corrected"], "Đề xuất", row["proposal"] or ""):
             lines.extend("    " + line for line in str(value).splitlines())
+            lines.append("")
+        for change in row.get("retry_changes", []):
+            lines.append("    " + change["stage"])
+            if "error" in change:
+                lines.append("    Cần kiểm tra liên kết nguồn")
+            else:
+                for key, label in (("before", "Trước khi đọc lại"), ("after", "Sau khi đọc lại")):
+                    lines.append("    " + label)
+                    lines.extend("    " + line for line in change[key].splitlines())
             lines.append("")
         for asset in (row["crop"].get("assets") or {}).values():
             lines.extend([f"![Ảnh nguồn]({asset['path']})", ""])

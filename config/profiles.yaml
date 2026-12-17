@@ -9,7 +9,11 @@ profiles:
     ocr_scope: all_pages
     ocr_source_policy: gpu_ocr_only_v1
     bridge_policy: raster-plus-gpu-text-v1
-    document_layout: {method: region_tree_graph_v1, furniture: {method: document_context_v3}}
+    document_layout:
+      method: region_tree_graph_v1
+      furniture: {method: document_context_v3}
+      index_table_occurrences: true
+      cache_layout_geometry: true
     render_dpi: 180
     # Dispose of the normalized view after each phase; keep input bytes/hash.
     pdf_render_policy: normalized_memory_v1
@@ -17,6 +21,20 @@ profiles:
     vietocr_variant: vgg_transformer
     num_threads: 2
     batch_size: 4
+    # Preserve upstream batch/EOS/confidence; ties and nonfinite scores use CPU topk.
+    vietocr_inference:
+      causal_mask_cache: false
+      gpu_token_selection: true
+      # Roll back these two switches independently without changing the batch.
+      cross_attention_cache: true
+      cuda_graph: true
+      split_cuda_graph: true
+      # Margin retries only. Disable the extension to cap split graphs at 64.
+      context_prefetch: true
+      context_gpu_prefix: true
+      context_graph_extension: true
+      context_group_skip: true
+      context_window_2: true
     layout: accurate
     model_registry: models/v62/runtime-models.json
     runtime:
@@ -29,6 +47,7 @@ profiles:
       tables: true
       formulas: true
       table_mode: fast
+      synchronous_render: true
       num_threads: 2
       ocr: false
       formula_max_tokens: 256

@@ -6,6 +6,15 @@ import numpy as np
 from ocr_text.numeric_guard import preserves_numeric_evidence
 
 
+def _blank_gaps(ink, minimum):
+    """Half-open blank runs, including leading and trailing whitespace."""
+    blank = np.empty(ink.size + 2, dtype=bool)
+    blank[0] = blank[-1] = False
+    np.equal(ink, 0, out=blank[1:-1])
+    edges = np.flatnonzero(blank[1:] != blank[:-1]).reshape(-1, 2)
+    return edges[edges[:, 1] - edges[:, 0] >= minimum].tolist()
+
+
 def observed_line_partitions(image):
     """Return contiguous source crops, never character-count-based boxes."""
     width, height = image.size
@@ -17,15 +26,12 @@ def observed_line_partitions(image):
     if background < 150:
         return []
     ink = (gray < background - max(20, background * .12)).sum(axis=0)
-    gaps, start = [], None
-    for x in range(width + 1):
-        blank = x < width and ink[x] == 0
-        if blank and start is None:
-            start = x
-        if not blank and start is not None:
-            if x - start >= max(3, math.ceil(height * .12)):
-                gaps.append((start + x) // 2)
-            start = None
+    gaps = {(a + b) // 2: b - a for a, b in _blank_gaps(ink, max(3, math.ceil(height * .12)))}
+    cuts = _cuts(width, height, target, gaps)
+    return [(image.crop((a, 0, b, height)), [a, 0, b, height]) for a, b in zip(cuts, cuts[1:])]
+
+
+def _cuts(width, height, target, gaps):
     cuts = [0]
     while width - cuts[-1] > target * 1.35:
         eligible = [x for x in gaps if cuts[-1] + .55 * target <= x <= cuts[-1] + 1.15 * target]
@@ -33,7 +39,7 @@ def observed_line_partitions(image):
             return []
         cuts.append(min(eligible, key=lambda x: abs(x - cuts[-1] - target)))
     cuts.append(width)
-    return [(image.crop((a, 0, b, height)), [a, 0, b, height]) for a, b in zip(cuts, cuts[1:])]
+    return cuts
 
 
 def retry_long_lines(images, texts, probabilities, recognize, *, skip_indices=()):
@@ -61,7 +67,7 @@ def retry_long_lines(images, texts, probabilities, recognize, *, skip_indices=()
         return list(texts), list(probabilities), {}
     candidates, scores = recognize(crops)
     audits = {}
-    for index, text, score, box in zip(pending, candidates, scores, boxes):
+    for index, text, score, box in zip(pending, candidates, scores, boxes, strict=True):
         score = float(score)
         score = score if math.isfinite(score) else 0.0
         baseline_score = float(probabilities[index])

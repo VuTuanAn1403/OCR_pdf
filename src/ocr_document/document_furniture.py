@@ -64,7 +64,7 @@ class DocumentFurnitureResolver:
             if name != "method":
                 setattr(self, name, value)
 
-    def resolve(self, doc):
+    def resolve(self, doc, *, cache_geometry=False):
         protect_table_continuation_lines(doc.pages)
         occurrences = []
         context = []
@@ -141,7 +141,7 @@ class DocumentFurnitureResolver:
                 block.role_reasons.append("FURNITURE_CANDIDATE")
         association = PageAssociation(doc, min_pages=self.min_pages, window=self.window, support_ratio=self.support_ratio,
             position_tolerance=self.position_tolerance, token_similarity_threshold=self.token_similarity_threshold,
-            learning_pages=self.learning_pages).resolve(occurrences)
+            learning_pages=self.learning_pages).resolve(occurrences, cache_geometry=cache_geometry)
         parameters = {"min_pages": self.min_pages, "window": self.window, "support_ratio": self.support_ratio,
                       "position_tolerance": self.position_tolerance, "edge_ratio": self.edge_ratio,
                       "token_similarity_threshold": self.token_similarity_threshold, "learning_pages": self.learning_pages}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import ExitStack
 
 from ocr_runtime.backend_probe import validate_ort_environment
 from ocr_runtime.paths import PROJECT_ROOT
@@ -31,6 +32,11 @@ if require_ort:
     except Exception as exc: report["errors"].append(str(exc))
 try:
     import torch
+    if sys.argv[3:] == ["defer"]:
+        if torch.cuda.is_initialized():
+            raise RuntimeError("CUDA initialized before the probe grant")
+        if sys.stdin.readline().strip() != "probe":
+            raise SystemExit(2)
     if device == "cuda":
         if not torch.cuda.is_available(): raise RuntimeError("Torch CUDA unavailable")
         x = torch.ones((16, 16), device="cuda")
@@ -58,12 +64,56 @@ def resolve_benchmark_policy(device, allow_cpu_benchmark):
     return "cpu_acceptance_benchmark" if device == "cpu" else "gpu_production_readiness"
 
 
-def inspect_environment(python, device, *, require_ort=True):
-    # This process exits before another environment is probed. No Torch import
-    # or torch.cuda call is made by the orchestrating interpreter.
-    result = subprocess.run([str(python), "-c", CHILD_PROBE, device, str(require_ort).lower()], cwd=PROJECT_ROOT,
-                            capture_output=True, text=True, encoding="utf-8", timeout=90,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+class ProbeSequence:
+    """Overlap CPU imports only. A closed pipe cannot grant GPU access."""
+
+    def __init__(self, docling_python):
+        self.python = str(docling_python)
+        self.stack = ExitStack()
+        self.child = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stack.close()
+
+    def start_imports(self):
+        from ocr_runtime.process_tree import ProcessTree
+        if self.child is not None:
+            raise RuntimeError("Docling probe already pending")
+        cmd = [self.python, "-c", CHILD_PROBE, "cuda", "false", "defer"]
+        child = subprocess.Popen(cmd, cwd=PROJECT_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                 start_new_session=os.name != "nt",
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        self.stack.enter_context(child)
+        try:
+            tree = ProcessTree(child)
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+        self.stack.callback(tree.close)
+        self.child = child
+
+    def finish(self, python):
+        if self.child is None or str(python) != self.python:
+            raise RuntimeError("Mismatched deferred GPU probe")
+        stdout, stderr = self.child.communicate(input="probe\n", timeout=90)
+        return subprocess.CompletedProcess(self.child.args, self.child.returncode, stdout, stderr)
+
+
+def inspect_environment(python, device, *, require_ort=True, sequence=None):
+    # The text child must exit before the Docling child can run any CUDA work.
+    if sequence is not None and device == "cuda" and require_ort:
+        sequence.start_imports()
+    if sequence is not None and device == "cuda" and not require_ort:
+        result = sequence.finish(python)
+    else:
+        result = subprocess.run([str(python), "-c", CHILD_PROBE, device, str(require_ort).lower()], cwd=PROJECT_ROOT,
+                                capture_output=True, text=True, encoding="utf-8", timeout=90,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if result.returncode:
         return {"python": str(python), "status": "FAILED", "errors": [result.stderr[-2000:]]}
     try:

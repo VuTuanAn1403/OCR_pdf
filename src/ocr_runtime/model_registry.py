@@ -1,10 +1,24 @@
 """Validate the model files selected by a locked GPU request, without loading models."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from ocr_contracts.processing import IdentityMismatch
 from ocr_runtime.paths import registry_model_path, vietocr_registry_files
+
+
+def first_changed_file(expected, digest):
+    """Read every file anew at each gate. Report the first mismatch in manifest order."""
+    if len(expected) < 2 or os.environ.get("OCR_PARALLEL_MODEL_HASH", "1") != "1":
+        return next((p for p, value in expected.items() if digest(p) != value), None)
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Schedule the largest weights first. Never share digests across checks.
+    paths = sorted(expected, key=lambda p: Path(p).stat().st_size, reverse=True)
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="model-hash") as pool:
+        hashes = {p: pool.submit(digest, p) for p in paths}
+        return next((p for p, value in expected.items() if hashes[p].result() != value), None)
 
 
 # Selection made by the locked Docling 2.137.0 default pipeline. These are

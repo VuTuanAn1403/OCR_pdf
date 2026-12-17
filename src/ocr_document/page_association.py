@@ -78,7 +78,35 @@ def _same_family(a, b):
 def _compatible(a, b, tolerance):
     if a.role != b.role or not _same_family(a.page, b.page):
         return False
-    ga, gb = a.geometry, b.geometry
+    return _compatible_geometry(a, b, a.geometry, b.geometry, tolerance)
+
+
+def _cached_comparison(occurrences):
+    """Use only this pass's immutable page dimensions and normalized boxes."""
+    from functools import lru_cache
+
+    pages = {id(o.page): o.page for o in occurrences}
+    geometry = {}
+
+    @lru_cache(maxsize=512)
+    def family(a, b):
+        return _same_family(pages[a], pages[b])
+
+    def box(o):
+        key = id(o)
+        if key not in geometry:
+            geometry[key] = o.geometry
+        return geometry[key]
+
+    def compatible(a, b, tolerance):
+        if a.role != b.role or not family(id(a.page), id(b.page)):
+            return False
+        return _compatible_geometry(a, b, box(a), box(b), tolerance)
+
+    return compatible
+
+
+def _compatible_geometry(a, b, ga, gb, tolerance):
     if any(abs(ga[i]-gb[i]) > tolerance for i in (0, 1, 2)) or abs(ga[3]-gb[3]) > .01:
         return False
     x, y = a.block.font_size, b.block.font_size
@@ -177,7 +205,8 @@ class PageAssociation:
             "bbox": list(b.bbox), "source_id": b.source_id,
             "block_index": next(i for i, block in enumerate(p.blocks, 1) if block is b)})
 
-    def resolve(self, occurrences):
+    def resolve(self, occurrences, *, cache_geometry=False):
+        compatible = _cached_comparison(occurrences) if cache_geometry else _compatible
         slots = [(o, slot) for o in occurrences for slot in _slots(o.key)]
         normalized = {id(o.block): o.key for o in occurrences}
         bare = {id(o.block) for o, s in slots if _standalone(o, s)}
@@ -186,7 +215,7 @@ class PageAssociation:
             variable = _variable_key(focus, slot)
             offset = slot.value-focus.page.page_num
             peers = [(o, s) for o, s in slots if s.kind == slot.kind and s.total == slot.total
-                     and s.value-o.page.page_num == offset and _compatible(focus, o, self.tolerance)
+                     and s.value-o.page.page_num == offset and compatible(focus, o, self.tolerance)
                      and token_similarity(variable, _variable_key(o, s)) >= self.similarity]
             support, scope, parity = self._support(focus, [o for o, s in peers])
             if not support:
@@ -218,7 +247,7 @@ class PageAssociation:
                     focus.block.review_reason_codes = sorted(set(focus.block.review_reason_codes + ["PAGE_NUMBER_BODY_CONFLICT"]))
                 continue
             key = normalized[id(focus.block)]
-            peers = [o for o in grouped[(focus.role, focus.heading)] if _compatible(focus, o, self.tolerance)
+            peers = [o for o in grouped[(focus.role, focus.heading)] if compatible(focus, o, self.tolerance)
                      and token_similarity(key, normalized[id(o.block)]) >= self.similarity]
             support, scope, parity = self._support(focus, peers)
             b = focus.block

@@ -33,19 +33,32 @@ inprocess = [
     "torch>=2.1.0,<=2.14.0",
     "torchvision>=0.16.0,<=0.29.0",
     "vietocr==0.3.13",
-    "tabulate>=0.9.0,<=0.10.0",
     "tqdm>=4.65.0,<=4.70.0",
     "requests>=2.28.0,<=2.34.2",
     # VietOCR imports pkg_resources at runtime; match requirements.txt.
     "setuptools>=65.5.1,<70.0.0",
 ]
 gpu = ["ocr-pdf[inprocess]", "onnxruntime-gpu==1.23.2"]
-cpu-benchmark = ["ocr-pdf[inprocess]", "onnxruntime>=1.18.0,<=1.29.0"]
+cpu-benchmark = ["ocr-pdf[inprocess]", "onnxruntime>=1.18.0,<=1.29.0", "tabulate>=0.9.0,<=0.10.0"]
 # Existing 6.1 profiles and model checks (requirements-legacy.txt). Never
 # combine with the gpu extra.
-legacy = ["ocr-pdf[inprocess]", "rapidocr-onnxruntime>=1.3.0,<=1.4.4", "onnxruntime>=1.18.0,<=1.29.0"]
-test = ["pytest>=8.0.0,<=9.1.1", "import-linter==2.5.2", "apted>=1.0.3", "scipy>=1.10,<2.0", "beautifulsoup4>=4.12,<5.0", "pycocotools>=2.0.7,<3"]
-research = ["apted>=1.0.3", "scipy>=1.10,<2.0", "beautifulsoup4>=4.12,<5.0", "pycocotools>=2.0.7,<3"]
+legacy = ["ocr-pdf[inprocess]", "rapidocr-onnxruntime>=1.3.0,<=1.4.4", "onnxruntime>=1.18.0,<=1.29.0", "tabulate>=0.9.0,<=0.10.0"]
+test = [
+    "pytest>=8.0.0,<=9.1.1",
+    "import-linter==2.5.2",
+    "apted>=1.0.3",
+    "scipy>=1.10,<2.0",
+    "beautifulsoup4>=4.12,<5.0",
+    "pycocotools>=2.0.7,<3",
+    "tabulate>=0.9.0,<=0.10.0",
+]
+research = [
+    "apted>=1.0.3",
+    "scipy>=1.10,<2.0",
+    "beautifulsoup4>=4.12,<5.0",
+    "pycocotools>=2.0.7,<3",
+    "tabulate>=0.9.0,<=0.10.0",
+]
 dev = ["import-linter==2.5.2"]
 
 # Install editable (`pip install -e ".[app]"`) for the unified supervisor.

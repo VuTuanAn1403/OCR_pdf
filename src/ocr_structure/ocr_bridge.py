@@ -35,7 +35,7 @@ def load_bridge_font(path=None):
     return path, font
 
 
-def _vertical_placement(target, block, font):
+def _vertical_placement(target, block, font, writer):
     angle = block.recognition_provenance.get("rotation_clockwise_degrees")
     horizontal_retry = block.recognition_provenance.get("method") == LINE_ORIENTATION_METHOD
     if type(angle) is not int or (angle not in (90, 270) and not (horizontal_retry and angle in (0, 180))):
@@ -60,7 +60,7 @@ def _vertical_placement(target, block, font):
         cross_margin = (box.height - thickness * size) / 2
         anchor = ((box.x0 + along_margin, box.y0 + cross_margin + font.ascender * size) if angle == 0
                   else (box.x1 - along_margin, box.y1 - cross_margin - font.ascender * size))
-        placed = target.insert_text(anchor, text, fontname="OCRBridge", fontsize=size, rotate=angle, render_mode=3)
+        placed = writer.insert_text(anchor, text, fontname="OCRBridge", fontsize=size, rotate=angle, render_mode=3)
         return None if placed == 1 else "text_could_not_be_inserted"
     size = min(box.height * .98 / advance, box.width * .9 / thickness)
     cross_margin = (box.width - thickness * size) / 2
@@ -72,7 +72,7 @@ def _vertical_placement(target, block, font):
         anchor = (box.x0 + cross_margin + font.ascender * size, box.y1 - along_margin)
     else:
         anchor = (box.x0 + cross_margin - font.descender * size, box.y0 + along_margin)
-    placed = target.insert_text(anchor, text, fontname="OCRBridge", fontsize=size, rotate=angle, render_mode=3)
+    placed = writer.insert_text(anchor, text, fontname="OCRBridge", fontsize=size, rotate=angle, render_mode=3)
     return None if placed == 1 else "text_could_not_be_inserted"
 
 
@@ -166,12 +166,20 @@ def ocr_bridge(source_page, extracted_page, dpi, *, font_path=None, orientation_
     with pymupdf.open() as bridge:
         target = bridge.new_page(width=extracted_page.width, height=extracted_page.height)
         target.insert_image(target.rect, pixmap=source_page.get_pixmap(dpi=dpi, alpha=False))
-        target.insert_font(fontname="OCRBridge", fontfile=str(font_path))
+        font_xref = target.insert_font(fontname="OCRBridge", fontfile=str(font_path))
+        if os.environ.get("OCR_BRIDGE_GLYPH_PREFETCH", "1") == "1":
+            # Bound the optional warmup even for unsupported non-BMP input.
+            highest = max((ord(c) for block, _, _ in sources for c in block.text), default=0)
+            if 255 < highest < 0x3000:
+                bridge.get_char_widths(font_xref, highest + 1)
+        # A shape writes one content stream. Preserve original insertion order,
+        # coordinates, render mode and font. Never share across pages.
+        writer = target.new_shape() if os.environ.get("OCR_BRIDGE_BATCH_TEXT", "1") == "1" else target
         for _, (block, index, evidence_index) in sorted(enumerate(sources), key=_bridge_insertion_key):
             if block.source == "native":
                 raise ValueError("OCR bridge refuses native text")
             if is_oriented_line_candidate(block.recognition_provenance):
-                reason = _vertical_placement(target, block, font)
+                reason = _vertical_placement(target, block, font, writer)
                 if orientation_placements is not None:
                     record = {
                         "source_id": block.source_id, "block_index": index, "bbox": list(block.bbox),
@@ -192,7 +200,9 @@ def ocr_bridge(source_page, extracted_page, dpi, *, font_path=None, orientation_
                     continue
                 size = min(max(1., (y1-y0)/max(1,len(block.text.splitlines()))*.70),
                            max(1., (x1-x0)/max(.1,font.text_length(line, fontsize=1))))
-                target.insert_text((x0, y0+size*(line_index+1)), line, fontname="OCRBridge", fontsize=size, render_mode=3)
+                writer.insert_text((x0, y0+size*(line_index+1)), line, fontname="OCRBridge", fontsize=size, render_mode=3)
+        if writer is not target:
+            writer.commit(overlay=True)
         if orientation_placements:
             _record_placed_geometry(target, [block for block, _, _ in sources], orientation_placements)
         yield bridge

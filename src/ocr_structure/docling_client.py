@@ -147,7 +147,8 @@ class DoclingStructureExtractor:
         digest = hashlib.sha256(json.dumps(self.options, sort_keys=True).encode())
         digest.update(SCHEMA_VERSION.encode())
         digest.update(str(self.python.absolute()).encode())
-        for path in (Path(__file__), docling_worker_path(), docling_server_module(),
+        server = docling_server_module()
+        for path in (Path(__file__), docling_worker_path(), server, server.with_name("docling_sync_backend.py"),
                      ROOT / "requirements-docling.lock.txt", models_dir() / "docling/model_manifest.json"):
             if path.is_file():
                 digest.update(path.read_bytes())

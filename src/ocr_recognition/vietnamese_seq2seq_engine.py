@@ -46,10 +46,16 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
 
     def __init__(self, batch_size: int = 16, device: Optional[str] = None, num_threads: Optional[int] = None,
                  detector=None, horizontal_180_retry_threshold=None, line_upscale: int = 1,
-                 variant: str = "vgg_seq2seq"):
+                 variant: str = "vgg_seq2seq", inference_options: Optional[Dict[str, Any]] = None,
+                 preserve_uncertain_punctuation: bool = False):
+        from ocr_recognition.vietocr_runtime import CONTEXT_OPTIONS, configure_predictor, runtime_settings
+        inference_options = runtime_settings(inference_options)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         self.batch_size = batch_size
+        if type(preserve_uncertain_punctuation) is not bool:
+            raise ValueError("preserve_uncertain_punctuation must be a boolean")
+        self.preserve_uncertain_punctuation = preserve_uncertain_punctuation
         if type(line_upscale) is not int or not 1 <= line_upscale <= 4:
             raise ValueError("line_upscale must be an integer from 1 to 4")
         # V8-050 candidate: cubic upscale of each line crop before VietOCR; 1 is off.
@@ -103,9 +109,20 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
             else:
                 cfg = Cfg.load_config_from_name("vgg_seq2seq")
             cfg["device"] = requested_device
-            type(self)._recognizer = Predictor(cfg)
+            # Release any runtime-owned GPU masks before replacing the model.
+            type(self)._recognizer = configure_predictor(self._recognizer)
+            if variant == "vgg_transformer":
+                from ocr_recognition.vietocr_runtime import load_transformer_predictor
+                type(self)._recognizer = load_transformer_predictor(cfg, Predictor)
+            else:
+                type(self)._recognizer = Predictor(cfg)
             type(self)._device = requested_device
             type(self)._model_signature = signature
+        type(self)._recognizer = configure_predictor(self._recognizer, inference_options)
+        self.optimize_context = (self.recognition_context and str(self._device).startswith("cuda")
+                                 and inference_options["gpu_token_selection"]
+                                 and any(inference_options.get(key) for key in CONTEXT_OPTIONS)
+                                 and self._recognizer.supported)
 
     @staticmethod
     def _guard_repetition(text: str) -> Tuple[str, bool]:
@@ -128,24 +145,25 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
 
         had_repetition = False
         best_i = len(words)
-        for k in range(1, 5):
-            for i in range(len(words)):
-                if i + 3 * k <= len(words):
-                    pattern = [w.lower() for w in words[i : i + k]]
-                    rep = 1
-                    while i + (rep + 1) * k <= len(words):
-                        next_chunk = [w.lower() for w in words[i + rep * k : i + (rep + 1) * k]]
-                        if next_chunk == pattern:
-                            rep += 1
-                        else:
-                            break
-                    if rep >= 3:
-                        if i + rep * k < len(words):
-                            return text.strip(), False, "repetition_with_suffix"
-                        if i + k < best_i:
-                            best_i = i + k
-                            had_repetition = True
-                        break
+        # Compare lowercased tokens once. A candidate must contain three
+        # complete copies. Preserve the original order of k and starting index.
+        folded = [word.lower() for word in words]
+        size = len(words)
+        for k in range(1, min(4, size // 3) + 1):
+            for i in range(size - 3 * k + 1):
+                if folded[i] != folded[i + k] or folded[i] != folded[i + 2 * k]:
+                    continue
+                pattern = folded[i:i + k]
+                if pattern != folded[i + k:i + 2 * k] or pattern != folded[i + 2 * k:i + 3 * k]:
+                    continue
+                end = i + 3 * k
+                while end + k <= size and folded[end:end + k] == pattern:
+                    end += k
+                if end < size:
+                    return text.strip(), False, "repetition_with_suffix"
+                best_i = min(best_i, i + k)
+                had_repetition = True
+                break
 
         truncated_words = words[:best_i] if had_repetition else words
         cleaned = " ".join(truncated_words).strip()
@@ -231,6 +249,7 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
         # chunking to avoid turning each bounded batch into many single lines.
         # Scatter predictions back to detection order below.
         pil_crops = []
+        preserve_punctuation = getattr(self, "preserve_uncertain_punctuation", False)
         for item in boxes_and_crops:
             item["candidate_indices"] = list(range(len(pil_crops), len(pil_crops) + len(item["variants"])))
             pil_crops.extend(crop for _, crop in item["variants"])
@@ -241,7 +260,7 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
         if getattr(self, "recognition_context", False):
             original_crops = list(pil_crops)
             pil_crops, recognized_texts, recognized_probs, context_audits = retry_line_context(
-                pil_crops, recognized_texts, recognized_probs, self._recognize_crops)
+                pil_crops, recognized_texts, recognized_probs, self._recognize_context_crops)
             pil_crops, recognized_texts, recognized_probs, numeric_context_audits = retry_numeric_context(
                 pil_crops, recognized_texts, recognized_probs, self._recognize_crops)
             # Keep a successful full-line consensus for ordinary lines. Very
@@ -286,27 +305,27 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
 
         # 3. Format results
         results = []
+        probabilities = [max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
+                         for value in map(float, recognized_probs)]
+
+        def usable_at(index):
+            original = unicodedata.normalize("NFC", recognized_texts[index]).strip()
+            cleaned, noise = self._guard_repetition(original if preserve_punctuation else original.replace(" ? ", " - "))
+            if not preserves_numeric_evidence(original, cleaned):
+                return bool(original)
+            return bool(cleaned) and not noise
+
         for item in boxes_and_crops:
-            def probability_at(index):
-                value = float(recognized_probs[index])
-                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
-
-            def usable_at(index):
-                original = unicodedata.normalize("NFC", recognized_texts[index]).strip()
-                cleaned, noise = self._guard_repetition(original.replace(" ? ", " - "))
-                if not preserves_numeric_evidence(original, cleaned):
-                    return bool(original)  # numeric guard retains the raw reading
-                return bool(cleaned) and not noise
-
-            # Stable ties retain the original orientation. This score is a
-            # routing heuristic, never an independent accuracy certificate.
             indices = item["candidate_indices"]
-            idx = max(indices, key=lambda i: (usable_at(i), bool(recognized_texts[i].strip()), probability_at(i)))
             selection = "uncalibrated_recognizer_probability"
-            if len(indices) == 2 and [angle for angle, _ in item["variants"]] == [0, 180]:
+            if len(indices) == 1:
+                idx = indices[0]
+            elif len(indices) == 2 and [angle for angle, _ in item["variants"]] == [0, 180]:
                 idx, selection = select_horizontal_direction(
-                    indices[0], indices[1], recognized_texts,
-                    [probability_at(i) for i in range(len(recognized_texts))], usable_at)
+                    indices[0], indices[1], recognized_texts, probabilities, usable_at)
+            else:
+                # Stable ties retain the original orientation.
+                idx = max(indices, key=lambda i: (usable_at(i), bool(recognized_texts[i].strip()), probabilities[i]))
             rotation = item["variants"][indices.index(idx)][0]
             crop_provenance = {}
             if len(indices) > 1:
@@ -317,7 +336,7 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
                     "detector_bbox_pixels": list(item["bbox"]),
                     "crop_bbox_pixels": list(item["crop_bbox_pixels"]), "source_image_shape": list(img_bgr.shape),
                     "candidates": [{"rotation_clockwise_degrees": angle,
-                                    "text_raw": recognized_texts[index], "confidence": probability_at(index)}
+                                    "text_raw": recognized_texts[index], "confidence": probabilities[index]}
                                    for (angle, _), index in zip(item["variants"], indices)],
                 })
             context_readings = [{"rotation_clockwise_degrees": angle, **context_audits[index]}
@@ -356,7 +375,7 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
                 corrections.append("trim_whitespace")
 
             # In VietOCR, replace common question marks representing soft hyphens or broken dashes
-            before_guard = norm_text.replace(" ? ", " - ")
+            before_guard = norm_text if preserve_punctuation else norm_text.replace(" ? ", " - ")
             candidate, candidate_noise, repetition_reason = self._repetition_candidate(before_guard)
             clean_text = candidate
             repetition_provenance = {}
@@ -392,8 +411,10 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
             if not clean_text:
                 continue
 
-            probability = probability_at(idx)
+            probability = probabilities[idx]
             review_reasons = (["numeric_cleanup_rejected"] if numeric_cleanup_rejected else [])
+            if preserve_punctuation and " ? " in norm_text:
+                review_reasons.append("uncertain_punctuation_preserved")
             if context_readings:
                 review_reasons.append("recognition_context_requires_review")
             if numeric_readings:
@@ -421,7 +442,12 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
 
         return results
 
-    def _recognize_crops(self, pil_crops):
+    def _recognize_context_crops(self, pil_crops):
+        if (getattr(self, "optimize_context", False) and self.batch_size == 4 and self.line_upscale == 1):
+            return self._recognize_crops(pil_crops, line_context=True)
+        return self._recognize_crops(pil_crops)
+
+    def _recognize_crops(self, pil_crops, *, line_context=False):
         """Bound batches, preserve order, and split only the chunk that OOMs."""
         factor = getattr(self, "line_upscale", 1)
         if factor != 1:
@@ -430,14 +456,31 @@ class VietnameseSeq2SeqEngine(BaseOCREngine):
         recognition_order = sorted(range(len(pil_crops)), key=lambda i: pil_crops[i].width / pil_crops[i].height)
         recognized_texts, recognized_probs = [""] * len(pil_crops), [0.0] * len(pil_crops)
         pending = [recognition_order[start:start + self.batch_size] for start in range(0, len(pil_crops), self.batch_size)]
+        prefetched = None
+        if line_context and len(pil_crops) >= 16 and self._recognizer.options.get("context_prefetch"):
+            # Freeze the batch boundaries before the consumer starts removing chunks.
+            prefetched = self._recognizer.prefetch_context(pil_crops, tuple(pending))
         while pending:
             indices = pending.pop(0)
             chunk = [pil_crops[index] for index in indices]
             try:
-                texts, probs = self._recognizer.predict_batch(chunk, return_prob=True)
+                if line_context:
+                    prepared = next(prefetched) if prefetched is not None else self._recognizer.prepare_batch(chunk)
+                    texts, probs = self._recognizer.predict_prepared(prepared, return_prob=True, line_context=True)
+                else:
+                    texts, probs = self._recognizer.predict_batch(chunk, return_prob=True)
                 if len(texts) != len(chunk) or len(probs) != len(chunk):
                     raise ValueError("VietOCR batch result does not match the crop count")
             except Exception as exc:
+                if line_context:
+                    # Never consume a prefetched batch after a split or failed preparation.
+                    if prefetched is not None:
+                        prefetched.close()
+                        prefetched = None
+                    line_context = False
+                    if "out of memory" not in str(exc).lower():
+                        pending.insert(0, indices)
+                        continue
                 if "out of memory" in str(exc).lower():
                     if len(indices) == 1:
                         raise RuntimeError("VietOCR OOM at batch 1; checkpoint/restart the stage or use more VRAM") from exc

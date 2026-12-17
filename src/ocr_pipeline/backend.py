@@ -6,19 +6,29 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
+from contextlib import nullcontext
 
 from ocr_runtime.config import ConfigError, UNIFIED_PIPELINES, declared_pipeline, load_profiles, get_profile
 from ocr_runtime.pipeline_policy import PIPELINE, validate_profile
 from ocr_contracts.protocol import DOCUMENT_WORKER_PROTOCOL
 from ocr_pipeline.scheduler import ROOT, sha256
 from ocr_runtime.fingerprint import code_fingerprints, source_fingerprint
-from ocr_runtime.model_registry import model_selection, validate_registry
+from ocr_runtime.model_registry import first_changed_file, model_selection, validate_registry
 from ocr_runtime.paths import (absolute_path_env, models_dir, registry_model_path, source_tree,
                                vietocr_model_dir, worker_pythonpath)
 from ocr_runtime.process_tree import PhaseExitError, ProcessTreeSurvived, supervised_run
 from ocr_artifacts.atomic_io import atomic_write_json
 from ocr_artifacts.digest import sha256_json_compact as digest
 from ocr_contracts.processing import PublicationError, DocumentProcessingError, IdentityMismatch
+
+
+def _check_bridge_font(python, font):
+    probe = subprocess.run([python, "-c",
+        "import sys; from ocr_structure.ocr_bridge import load_bridge_font; load_bridge_font(sys.argv[1])",
+        str(font)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        env={**os.environ, **absolute_path_env(), "PYTHONPATH": worker_pythonpath()})
+    if probe.returncode:
+        raise RuntimeError(f"OCR bridge preflight failed: {probe.stderr[-2400:]}")
 
 
 def prepare_backend(config_path, profile, env_root, *, preflight=True):
@@ -39,11 +49,20 @@ def prepare_backend(config_path, profile, env_root, *, preflight=True):
     # them (F06); a missing file fails here, before any model import.
     selection = validate_registry(registry, vietocr_variant=config.get("vietocr_variant", "vgg_seq2seq"))
     models = {selection[name]:checksum for name,checksum in registry["files"].items()}
-    for name, checksum in models.items():
+    for name in models:
         if not Path(name).is_file():
             raise FileNotFoundError(f"MODEL_MISSING: {name} (registry {registry_path})")
-        if sha256(name) != checksum:
-            raise IdentityMismatch(f"MODEL_LOCK_MISMATCH: {name}")
+    overlap = preflight and os.environ.get("OCR_OVERLAP_MODEL_VERIFY", "1") == "1"
+    # Keep the registry's expected digests separate from the runtime additions.
+    weights = models.copy()
+
+    def verify_weights():
+        changed_model = first_changed_file(weights, sha256)
+        if changed_model is not None:
+            raise IdentityMismatch(f"MODEL_LOCK_MISMATCH: {changed_model}")
+
+    if not overlap:
+        verify_weights()
     models[str(registry_path)] = sha256(registry_path)
     # Pin the bridge font along with other worker inputs. Resolve it without
     # importing PyMuPDF/Torch into this CPU-only supervisor.
@@ -70,17 +89,32 @@ def prepare_backend(config_path, profile, env_root, *, preflight=True):
     config["docling"]["dependency_lock"] = next(p for p in locks if p.endswith("docling-gpu.lock"))
     if preflight:
         from ocr_runtime import gpu_lease, preflight as probes
-        with gpu_lease.lease_for_gpu(gpu_lease.gpu_snapshot("cuda")):
-            for role in ("text","docling"):
-                probe = probes.inspect_environment(interpreters[f"{role}_python"],"cuda",require_ort=role=="text")
-                if probe["status"] == "FAILED":
-                    raise RuntimeError(f"GPU preflight failed for {role}: {probe['errors']}")
-        probe = subprocess.run([interpreters["text_python"], "-c",
-            "import sys; from ocr_structure.ocr_bridge import load_bridge_font; load_bridge_font(sys.argv[1])",
-            str(font)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
-            env={**os.environ, **absolute_path_env(), "PYTHONPATH": worker_pythonpath()})
-        if probe.returncode:
-            raise RuntimeError(f"OCR bridge preflight failed: {probe.stderr[-2400:]}")
+        imports = (probes.ProbeSequence(interpreters["docling_python"])
+                   if os.environ.get("OCR_PREFETCH_PROBE", "1") == "1" else nullcontext())
+        from concurrent.futures import ThreadPoolExecutor
+        # Independent CPU-only child. Its success is required before returning
+        # any backend, and the context joins it also on probe failures.
+        parallel = os.environ.get("OCR_PARALLEL_FONT_CHECK", "1") == "1"
+        with (ThreadPoolExecutor(max_workers=2) if parallel or overlap else nullcontext()) as pool:
+            verification = pool.submit(verify_weights) if overlap else None
+            check = pool.submit(_check_bridge_font, interpreters["text_python"], font) if parallel else None
+            try:
+                snapshot = gpu_lease.gpu_snapshot("cuda")
+            finally:
+                # Only nvidia-smi and the CPU font check can overlap hashing.
+                # A digest failure must precede any lease, CUDA probe or model load.
+                if verification is not None:
+                    verification.result()
+            with gpu_lease.lease_for_gpu(snapshot), imports as sequence:
+                for role in ("text","docling"):
+                    probe = probes.inspect_environment(interpreters[f"{role}_python"], "cuda",
+                                                       require_ort=role=="text", sequence=sequence)
+                    if probe["status"] == "FAILED":
+                        raise RuntimeError(f"GPU preflight failed for {role}: {probe['errors']}")
+            if check is None:
+                _check_bridge_font(interpreters["text_python"], font)
+            else:
+                check.result()
     fingerprints = code_fingerprints()
     # The model selection belongs to the snapshot (F06): document owners and
     # workers start with these directories, not with the environment of the
@@ -104,9 +138,9 @@ def verify_runtime(backend):
     elif source_fingerprint() != backend["source_fingerprint"]:
         # Batches created before P11a pinned the fingerprint of all code.
         raise IdentityMismatch("Source changed after batch snapshot")
-    for path, checksum in {**backend["model_hashes"],**backend["lock_hashes"]}.items():
-        if sha256(path) != checksum:
-            raise IdentityMismatch(f"Runtime input changed: {path}")
+    path = first_changed_file({**backend["model_hashes"], **backend["lock_hashes"]}, sha256)
+    if path is not None:
+        raise IdentityMismatch(f"Runtime input changed: {path}")
     if "model_selection" in backend:
         current = model_selection({"files": backend["model_selection"]})
         moved = sorted(name for name, path in backend["model_selection"].items() if current[name] != path)

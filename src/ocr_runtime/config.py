@@ -123,9 +123,13 @@ def furniture_settings(layout: Dict[str, Any]) -> Dict[str, Any]:
 def document_layout_settings(config: Dict[str, Any]) -> Dict[str, Any]:
     """Keep the selected reading order; resolve furniture at document scope."""
     value = config.get("document_layout", {"method": "legacy"})
-    if (not isinstance(value, dict) or set(value) - {"method", "min_gap", "furniture"}
+    if (not isinstance(value, dict) or set(value) - {
+            "method", "min_gap", "furniture", "index_table_occurrences", "cache_layout_geometry"}
             or value.get("method", "legacy") not in DOCUMENT_LAYOUT_METHODS):
         raise ConfigError("document_layout accepts method: legacy | region_tree_graph_v1, min_gap and furniture")
+    for key in ("index_table_occurrences", "cache_layout_geometry"):
+        if key in value and type(value[key]) is not bool:
+            raise ConfigError(f"document_layout.{key} must be boolean")
     gap = value.get("min_gap", 3.)
     if isinstance(gap, bool) or not isinstance(gap, (int, float)) or not math.isfinite(gap) or gap <= 0:
         raise ConfigError("document_layout.min_gap must be finite and positive")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from collections import Counter
+import faulthandler
 from importlib.metadata import version
 import json
 import logging
@@ -16,6 +17,40 @@ import sys
 import time
 
 PINNED_DOCLING = "2.137.0"
+SYNC_PARSE_VERSION = "7.22.3"
+SLOW_PAGE_SECONDS = 34
+
+
+@contextlib.contextmanager
+def _trace_slow_page(pdf):
+    """One diagnostic per slow conversion in this serial, single-owner worker."""
+    try:
+        faulthandler.dump_traceback_later(SLOW_PAGE_SECONDS, repeat=False, file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.warning("Cannot schedule Docling stack dump: %s", exc)
+        yield
+        return
+    try:
+        print(f"Docling page: {Path(pdf).name}", file=sys.stderr, flush=True)
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _pdf_format_options(options):
+    """Select a per-converter backend without replacing classes in Docling."""
+    enabled = options.get("synchronous_render", False)
+    if type(enabled) is not bool:
+        raise ValueError("docling.synchronous_render must be a boolean")
+    if not enabled:
+        return {}
+    installed = version("docling-parse")
+    if installed != SYNC_PARSE_VERSION:
+        logging.warning("Synchronous rendering requires docling-parse %s, found %s. Using stock backend.",
+                        SYNC_PARSE_VERSION, installed)
+        return {}
+    from ocr_workers.docling_sync_backend import SynchronousBridgeBackend
+    return {"backend": SynchronousBridgeBackend}
 
 
 class RuntimeErrors(logging.Handler):
@@ -70,7 +105,10 @@ def build_converter(options):
     pipeline.code_formula_options.model_spec = pipeline.code_formula_options.model_spec.model_copy(
         update={"max_new_tokens": int(options.get("formula_max_tokens", 256))})
     pipeline.code_formula_options.expansion_factor = float(options.get("formula_crop_margin", 0.05))
-    converter = DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline)})
+    pdf_format = PdfFormatOption(pipeline_options=pipeline, **_pdf_format_options(options))
+    converter = DocumentConverter(format_options={InputFormat.PDF: pdf_format})
+    if options.get("synchronous_render"):
+        print(f"Docling PDF backend: {pdf_format.backend.__name__}", file=sys.stderr, flush=True)
     # Load layout/table/formula models now, so a warm-up request measures
     # start-up separately from the first page (PERF-05).
     converter.initialize_pipeline(InputFormat.PDF)
@@ -245,7 +283,9 @@ def main():
                 captured = RuntimeErrors()
                 logging.getLogger().addHandler(captured)
                 try:
-                    response = convert_structures(converter, pipeline, request["pdf"], request.get("formula_hints", []))
+                    with _trace_slow_page(request["pdf"]):
+                        response = convert_structures(converter, pipeline, request["pdf"],
+                                                      request.get("formula_hints", []))
                 finally:
                     logging.getLogger().removeHandler(captured)
                 if captured.records:

@@ -40,6 +40,8 @@ def validate_profile(config, *, phase=None):
     docling = config.get("docling", {})
     if not isinstance(docling, dict):
         raise ConfigError("Unified Docling settings must be a mapping")
+    if type(docling.get("synchronous_render", False)) is not bool:
+        raise ConfigError("docling.synchronous_render must be a boolean")
     required_docling = {"enabled": phase != "text", "ocr": False, "strict_gpu": True,
                        "verify_placement": True, "tables": True, "formulas": True, "page_selection": "all"}
     if any(docling.get(k) != v or isinstance(v, bool) and type(docling.get(k)) is not bool

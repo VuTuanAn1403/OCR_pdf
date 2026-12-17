@@ -77,6 +77,123 @@ def text_key(prepared):
     return scheduler.stage_key("text", {**prepared, "device": "cuda"}, identity, None, "code", "coordinator")
 
 
+@pytest.mark.parametrize("parallel", ["0", "1"])
+@pytest.mark.parametrize("failure", ["font", "gpu", None])
+def test_font_check_joined_and_failures_propagate(project, monkeypatch, parallel, failure):
+    from contextlib import nullcontext
+    from threading import Event
+    from ocr_runtime import gpu_lease, preflight
+    monkeypatch.setenv("OCR_PREFETCH_PROBE", "0")
+    monkeypatch.setenv("OCR_PARALLEL_FONT_CHECK", parallel)
+    monkeypatch.setattr(gpu_lease, "gpu_snapshot", lambda device: {})
+    monkeypatch.setattr(gpu_lease, "lease_for_gpu", lambda snapshot: nullcontext())
+    started, checked = Event(), Event()
+    probes = []
+
+    def font_check(python, font):
+        started.set()
+        assert Path(python) == project.envs / "text" / SUFFIX
+        assert Path(font).is_file()
+        checked.set()
+        if failure == "font":
+            raise RuntimeError("invalid font")
+
+    def inspect(python, device, **kwargs):
+        if parallel == "1":
+            assert started.wait(timeout=5)
+        else:
+            assert not started.is_set()
+        probes.append(Path(python).parents[1].name)
+        return {"status": "FAILED" if failure == "gpu" else "CAPABILITY_ONLY", "errors": ["invalid gpu"]}
+
+    monkeypatch.setattr(backend, "_check_bridge_font", font_check)
+    monkeypatch.setattr(preflight, "inspect_environment", inspect)
+    with pytest.raises(RuntimeError, match=f"invalid {failure}") if failure else nullcontext():
+        backend.prepare_backend(project.config, "unified_gpu_full_ocr", project.envs)
+    assert checked.is_set() == (failure != "gpu" or parallel == "1")
+    assert probes == (["text"] if failure == "gpu" else ["text", "docling"])
+
+
+@pytest.mark.parametrize("overlap", [None, "0", "1"])
+@pytest.mark.parametrize("font_parallel", ["0", "1"])
+def test_weight_check_precedes_cuda_even_when_snapshot_overlaps(project, monkeypatch, overlap, font_parallel):
+    from contextlib import nullcontext
+    from threading import Event
+    from ocr_runtime import gpu_lease, preflight
+
+    if overlap is None:
+        monkeypatch.delenv("OCR_OVERLAP_MODEL_VERIFY", raising=False)
+    else:
+        monkeypatch.setenv("OCR_OVERLAP_MODEL_VERIFY", overlap)
+    monkeypatch.setenv("OCR_PARALLEL_FONT_CHECK", font_parallel)
+    started, sampled, verified = Event(), Event(), Event()
+    verify = backend.first_changed_file
+    probes, fonts = [], []
+
+    def check(expected, digest):
+        assert set(expected) == {str(p.resolve()) for p in project.files.values()}
+        started.set()
+        if overlap != "0":
+            assert sampled.wait(timeout=5)
+        result = verify(expected, digest)
+        assert result is None
+        verified.set()
+        return result
+
+    def snapshot(device):
+        assert started.wait(timeout=5)
+        assert verified.is_set() == (overlap == "0")
+        sampled.set()
+        return {"device": device}
+
+    def lease(snapshot):
+        assert verified.is_set() and snapshot["device"] == "cuda"
+        return nullcontext()
+
+    def inspect(python, device, **kwargs):
+        assert verified.is_set()
+        probes.append(Path(python).parents[1].name)
+        return {"status": "CAPABILITY_ONLY"}
+
+    monkeypatch.setattr(backend, "first_changed_file", check)
+    monkeypatch.setattr(backend, "_check_bridge_font", lambda py, font: fonts.append(str(font)))
+    monkeypatch.setattr(gpu_lease, "gpu_snapshot", snapshot)
+    monkeypatch.setattr(gpu_lease, "lease_for_gpu", lease)
+    monkeypatch.setattr(preflight, "inspect_environment", inspect)
+    result = backend.prepare_backend(project.config, "unified_gpu_full_ocr", project.envs)
+    assert probes == ["text", "docling"] and fonts == [result["config"]["bridge_font"]]
+
+
+@pytest.mark.parametrize("failure", ["model", "snapshot", "both"])
+def test_early_verification_errors_never_grant_cuda(project, monkeypatch, failure):
+    from threading import Event
+    from ocr_runtime import gpu_lease, preflight
+
+    monkeypatch.setenv("OCR_OVERLAP_MODEL_VERIFY", "1")
+    monkeypatch.setenv("OCR_PARALLEL_FONT_CHECK", "1")
+    checked = Event()
+    monkeypatch.setattr(backend, "_check_bridge_font", lambda *a: checked.set())
+    monkeypatch.setattr(gpu_lease, "lease_for_gpu", lambda *a: pytest.fail("unexpected lease"))
+    monkeypatch.setattr(preflight, "inspect_environment", lambda *a, **kw: pytest.fail("unexpected CUDA"))
+    if failure != "model":
+        def fail_snapshot(device):
+            raise RuntimeError("unavailable snapshot")
+        monkeypatch.setattr(gpu_lease, "gpu_snapshot", fail_snapshot)
+    else:
+        monkeypatch.setattr(gpu_lease, "gpu_snapshot", lambda device: {})
+    if failure != "snapshot":
+        original = project.files[TABLE]
+        stamp = original.stat()
+        original.write_bytes(b"!" * stamp.st_size)
+        os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        expected = pytest.raises(IdentityMismatch, match="MODEL_LOCK_MISMATCH")
+    else:
+        expected = pytest.raises(RuntimeError, match="unavailable snapshot")
+    with expected:
+        backend.prepare_backend(project.config, "unified_gpu_full_ocr", project.envs)
+    assert checked.is_set()
+
+
 def test_pinned_paths_are_the_files_the_phases_load(project):
     prepared = project.prepare()
     pinned = set(prepared["model_hashes"]) - {str(project.registry.resolve()), prepared["config"]["bridge_font"]}
